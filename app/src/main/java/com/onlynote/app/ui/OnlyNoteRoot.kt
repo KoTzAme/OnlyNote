@@ -97,6 +97,11 @@ fun OnlyNoteRoot(viewModel: OnlyNoteViewModel = viewModel()) {
             .coerceIn(0.05f, 10f)
     }
 
+    // Пишется ли открытая заметка с нуля и пуста ли она сейчас: пока пуста,
+    // её строки в списке нет — иначе на выходе она мелькала на главном экране
+    // до автоудаления.
+    var editorBlank by remember { mutableStateOf(false) }
+
     var backupOpen by remember { mutableStateOf(false) }
     var autoBackup by remember { mutableStateOf<BackupEntry?>(null) }
     var documentBackups by remember { mutableStateOf<List<BackupEntry>>(emptyList()) }
@@ -139,6 +144,8 @@ fun OnlyNoteRoot(viewModel: OnlyNoteViewModel = viewModel()) {
      */
     fun openEditor(destination: Destination.Editor) {
         if (sliding) return
+        // Новая заметка сначала считается пустой: редактор скажет точнее.
+        editorBlank = destination.isNew
         slideProgress = 0f
         editorPlaced = false
         entryPause = 0L
@@ -180,6 +187,9 @@ fun OnlyNoteRoot(viewModel: OnlyNoteViewModel = viewModel()) {
     // будет двигать готовые слои, а не собирать второй экран с нуля.
     val editor = stack.lastOrNull() as? Destination.Editor
 
+    // Пустую новую заметку показывать в списке нечего: её сейчас удалят.
+    val hiddenNoteId = editor?.takeIf { it.isNew && editorBlank }?.noteId
+
     // Пустую новую заметку при выходе удаляют, и на миг экран остаётся без
     // неё: слой заметки уже нечего рисовать, а дом ещё скрыт перекрытием —
     // получался чёрный экран. Снимаем такую вершину сразу, как только заметки
@@ -204,6 +214,7 @@ fun OnlyNoteRoot(viewModel: OnlyNoteViewModel = viewModel()) {
             archiveListState = archiveListState,
             pagerState = homePager,
             snapshot = snapshot,
+            hiddenNoteId = hiddenNoteId,
             onOpenNote = { note ->
                 openEditor(Destination.Editor(noteId = note.id, isNew = false))
             },
@@ -252,6 +263,7 @@ fun OnlyNoteRoot(viewModel: OnlyNoteViewModel = viewModel()) {
                     onSave = { body -> viewModel.saveNote(note.id, body) },
                     onColorChange = { color -> viewModel.setColor(note.id, color) },
                     onDiscardBlank = { viewModel.deleteNote(note.id) },
+                    onBlankChange = { blank -> editorBlank = blank },
                 )
             }
         }

@@ -1,5 +1,7 @@
 package com.onlynote.app.ui.screens
 
+import android.animation.Animator
+import android.animation.AnimatorListenerAdapter
 import android.animation.ValueAnimator
 import android.content.ClipboardManager
 import android.annotation.SuppressLint
@@ -43,6 +45,8 @@ import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.res.ResourcesCompat
 import com.onlynote.app.R
+import com.onlynote.app.ui.theme.bottomCornerRadiusDp
+import com.onlynote.app.ui.theme.cornerClearanceDp
 import kotlin.math.abs
 import kotlin.math.ceil
 import kotlin.math.max
@@ -70,7 +74,22 @@ private const val FIELD_SIDE_PADDING = 6f
 private const val NOTE_AIR_TOP = 10f
 
 /** Воздух под последней строкой — ровно как под строкой курсора у клавиатуры. */
-private const val NOTE_AIR_BOTTOM = 10f
+/**
+ * Воздух под последней строкой, когда клавиатура поднята: 9 dp.
+ *
+ * Низ здесь — клавиатура: лишняя полоса только отнимает место у текста.
+ */
+private const val NOTE_AIR_BOTTOM = 9f
+
+/**
+ * Воздух под последней строкой, когда клавиатуры нет: 32 dp.
+ *
+ * Дуга скругления радиусом 135 px задевает только углы: на вертикали, где
+ * начинается текст (17 px от края), край экрана проходит на y = 2730. При
+ * воздухе 10 dp низ последней строки стоял на 2761 — буквы срезались дугой.
+ * 32 dp уводят его выше дуги с запасом.
+ */
+private const val NOTE_AIR_BOTTOM_VIEW = 32f
 
 
 /** Фейд под шапкой: снизу растворяется плавно, на 20 % длиннее прежнего.
@@ -92,8 +111,19 @@ private const val THUMB_FADE_IN_MS = 160L
 private const val THUMB_FADE_OUT_MS = 310L
 private const val THUMB_IDLE_MS = 600L
 
+/**
+ * Сколько нужно пройти, чтобы вышла полоска прокрутки: целый экран.
+ *
+ * 1.3: раньше порога не было вовсе — полоска выскакивала на первом же
+ * сдвиге, хотя при коротком свайпе и так видно, что текст поехал. Порог
+ * считается на сессию листания и не сбрасывается на касании: иначе каждый
+ * свайп заново набирал экран, а полоска между свайпами мигала.
+ */
+private const val THUMB_REVEAL_FRACTION = 1f
+
 /** Сколько ещё после отпускания пальца считать прокрутку «рукой» (инерция). */
 private const val SCROLL_AFTER_UP_MS = 1_200L
+
 
 /** Пауза после набора, в которую прокрутка к курсору не показывает полоску. */
 private const val TYPING_SCROLL_SUPPRESS_MS = 180L
@@ -165,11 +195,32 @@ internal class NoteEditText(context: Context) : EditText(context) {
     private var thumbAlpha = 0f
     private var thumbTarget = 0f
     private var thumbAnimator: ValueAnimator? = null
-    private val hideThumbRunnable = Runnable { animateThumb(0f, THUMB_FADE_OUT_MS) }
+
+    /**
+     * Погасить полоску, когда палец не движется.
+     *
+     * Пока палец на экране, полоска не уходит: пауза в движении — это не конец
+     * прокрутки, а человек притормозил или переставил палец. Раньше таймер
+     * в этот момент гасил её, и на возобновлённом движении она появлялась
+     * снова — полоска мигала прямо во время листания.
+     */
+    private val hideThumbRunnable = object : Runnable {
+        override fun run() {
+            if (touching) {
+                postDelayed(this, THUMB_IDLE_MS)
+                return
+            }
+            animateThumb(0f, THUMB_FADE_OUT_MS)
+        }
+    }
 
     private var touching = false
     private var lastTouchUp = 0L
     private var thumbSuppressedUntil = 0L
+
+    /** Пройденное расстояние в текущем движении: по нему решается, вышла ли полоска. */
+    private var thumbTravelled = 0f
+
 
     private var downAt = 0L
     private var downX = 0f
@@ -240,7 +291,15 @@ internal class NoteEditText(context: Context) : EditText(context) {
         // Воздух живёт в границах прокрутки (scrollMin/scrollMax).
         setPadding(dp(FIELD_SIDE_PADDING), 0, dp(FIELD_SIDE_PADDING), 0)
         typeface = ResourcesCompat.getFont(context, R.font.rubik_regular) ?: Typeface.DEFAULT
-        breakStrategy = Layout.BREAK_STRATEGY_HIGH_QUALITY
+        // Переносы только простые, в обоих режимах.
+        //
+        // Оптимизация (BREAK_STRATEGY_HIGH_QUALITY) ровнее укладывает концы
+        // строк, но пересчитывает весь абзац: набранный знак сдвигал слова на
+        // строках ВЫШЕ курсора, а при входе в правку весь текст переезжал.
+        // В заметке важнее, чтобы текст стоял на месте, чем ровный край:
+        // переносы по слогам у нас выключены, и выигрыш оптимизации — одно
+        // слово на абзац. BALANCED — то же самое, только мягче.
+        breakStrategy = Layout.BREAK_STRATEGY_SIMPLE
         hyphenationFrequency = Layout.HYPHENATION_FREQUENCY_NONE
         letterSpacing = 0f
         setLineSpacing(0f, 1f)
@@ -331,6 +390,10 @@ internal class NoteEditText(context: Context) : EditText(context) {
      * «Копировать» и «Выбрать всё», а клавиатура не выезжает.
      */
     fun applyMode(editable: Boolean) {
+        val maxBefore = scrollMaxPx()
+        // Стоял ли текст у самого конца — тогда и после смены режима его надо
+        // вести к новому концу, а не оставлять у старой границы.
+        val wasAtEnd = scrollY >= maxBefore - 1
         if (modeEditable == editable) {
             if (editable) isCursorVisible = true
             return
@@ -367,6 +430,14 @@ internal class NoteEditText(context: Context) : EditText(context) {
             caretVisible = false
             invalidate()
             hideThumbNow()
+        }
+        // Воздух внизу мог измениться (страховочный путь по режиму): держим
+        // конец заметки у новой границы.
+        val max = scrollMaxPx()
+        if (wasAtEnd) {
+            scrollTo(0, max)
+        } else {
+            scrollTo(0, scrollY.coerceIn(scrollMinPx(), max))
         }
     }
 
@@ -515,6 +586,8 @@ internal class NoteEditText(context: Context) : EditText(context) {
         val left = right - bar
         val top = laneInset + (lane - length) * fraction
 
+        // Концы у индикатора чёткие: у него меняется длина от заметки к заметке,
+        // и размытие на короткой съедало бы его почти целиком.
         thumbPaint.color = Color.argb(
             (0.35f * thumbAlpha * 255f).roundToInt(),
             255,
@@ -596,6 +669,14 @@ internal class NoteEditText(context: Context) : EditText(context) {
                 thumbAlpha = it.animatedValue as Float
                 invalidate()
             }
+            addListener(object : AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: Animator) {
+                    // Полоска погасла совсем — сессия листания кончилась:
+                    // следующий показ снова потребует пройти экран. Если
+                    // гашение отменили показом, цель уже 1 — счёт живёт.
+                    if (thumbTarget == 0f) thumbTravelled = 0f
+                }
+            })
             start()
         }
     }
@@ -613,7 +694,83 @@ internal class NoteEditText(context: Context) : EditText(context) {
      * отставать от пальца.
      */
     private val insetTop = dp(NOTE_AIR_TOP)
-    private val insetBottom = dp(NOTE_AIR_BOTTOM)
+
+    /**
+     * Низ поля.
+     *
+     * Зависит от высоты клавиатуры, а не от режима: пока клавиатура поднята —
+     * 10 dp, когда уехала — 32 dp, между ними линейно по её доле. Режим
+     * переключается одним кадром, а высота клавиатуры приходит покадрово,
+     * поэтому воздух меняется вместе с клавиатурой, а не скачком после неё.
+     *
+     * Страховка: если платформа ни разу не сообщила высоту IME (старые
+     * прошивки, окно в adjustPan), считаем по режиму — как было раньше.
+     */
+    private val insetBottom: Int
+        get() = if (imeSeen) {
+            airPx
+        } else if (modeEditable) {
+            airByInk(NOTE_AIR_BOTTOM)
+        } else {
+            airByInk(
+                cornerClearanceDp(
+                    bottomCornerRadiusDp(rootWindowInsets, resources.displayMetrics.density),
+                    FIELD_SIDE_PADDING,
+                    NOTE_AIR_BOTTOM_VIEW,
+                ),
+            )
+        }
+
+    /** Текущий воздух в пикселях, когда высота клавиатуры известна. */
+    private var airPx = dp(NOTE_AIR_BOTTOM_VIEW)
+
+    /** Высота клавиатуры, пришедшая из Compose: 0, когда её нет. */
+    private var imeHeight = 0
+
+    /** Была ли хоть раз замечена клавиатура: без этого формула врёт. */
+    private var imeSeen = false
+
+    /** Самая большая замеченная высота IME: это и есть «клавиатура поднята». */
+    private var imeFull = 0
+
+    /** Высота клавиатуры пришла из Compose. */
+    fun setImeHeight(px: Int) {
+        if (px == imeHeight) return
+        imeHeight = px
+        if (px > imeFull) imeFull = px
+        if (px > 0) imeSeen = true
+        if (!imeSeen || imeFull <= 0) return
+        val fraction = (px.toFloat() / imeFull).coerceIn(0f, 1f)
+        val bottom = airByInk(NOTE_AIR_BOTTOM).toFloat()
+        // У просмотра воздух не константа: он поднят до скругления конкретного
+        // экрана. Неизвестен радиус — работает запасные 32 dp.
+        val radius = bottomCornerRadiusDp(rootWindowInsets, resources.displayMetrics.density)
+        val viewAirDp = cornerClearanceDp(radius, FIELD_SIDE_PADDING, NOTE_AIR_BOTTOM_VIEW)
+        val top = airByInk(viewAirDp).toFloat()
+        setAir((bottom + (top - bottom) * (1f - fraction)).roundToInt())
+    }
+
+    /**
+     * Воздух в пикселях, считая от краски букв, а не от коробки строки.
+     *
+     * Коробка строки продолжается ниже букв на спуск шрифта (~4 dp), и воздух
+     * 10 dp по коробке давал 14 dp по краске: под кареткой вылезал кусок
+     * следующей строки. Отнимаем спуск, чтобы 10 dp были честными.
+     */
+    private fun airByInk(value: Float): Int =
+        (dp(value) - paint.fontMetrics.descent).roundToInt().coerceAtLeast(0)
+
+    /** Поставить воздух и, если текст стоял у конца, удержать его у границы. */
+    private fun setAir(px: Int) {
+        if (px == airPx) return
+        val wasAtEnd = scrollY >= scrollMaxPx() - 1
+        airPx = px
+        if (wasAtEnd) {
+            scrollTo(0, scrollMaxPx())
+        } else {
+            scrollTo(0, scrollY.coerceIn(scrollMinPx(), scrollMaxPx()))
+        }
+    }
 
     /** Верхняя граница прокрутки: первая строка на 10 dp ниже разделителя. */
     fun scrollMinPx(): Int = -insetTop
@@ -709,7 +866,7 @@ internal class NoteEditText(context: Context) : EditText(context) {
     /**
      * Строка курсора не должна уходить за клавиатуру.
      *
-     * Нижняя граница — `height - insetBottom`: это и есть отступ 10 dp до
+     * Нижняя граница — `height - insetBottom`: это и есть отступ до
      * клавиатуры. Двигаем ровно на нехватку, в том же кадре, где пришла буква.
      */
     private fun ensureCaretVisible() {
@@ -763,6 +920,8 @@ internal class NoteEditText(context: Context) : EditText(context) {
         thumbAnimator?.cancel()
         thumbTarget = 0f
         thumbAlpha = 0f
+        // Полоски нет — следующий показ снова требует пройти экран.
+        thumbTravelled = 0f
         invalidate()
     }
 
@@ -907,7 +1066,14 @@ internal class NoteEditText(context: Context) : EditText(context) {
         // Подавление относится только к программной прокрутке: если палец на
         // экране или едет инерция, полоска появляется сразу, без задержки.
         val userDriven = touching || !flingScroller.isFinished
+        if (userDriven) thumbTravelled += abs(t - oldt).toFloat()
         if (!userDriven && now < thumbSuppressedUntil) return
+        // Порог: пока пройдено меньше экрана, полоски нет — короткий свайп
+        // виден по самому тексту, а полоска на нём только мигала. Порог живёт
+        // на сессию листания: касание его не обнуляет (иначе каждый свайп
+        // заново набирал экран и полоска мигала между свайпами), а обнуляется
+        // он, когда полоска погасла совсем.
+        if (thumbTravelled < height * THUMB_REVEAL_FRACTION) return
         if (userDriven || now - lastTouchUp <= SCROLL_AFTER_UP_MS) showThumb()
     }
 
@@ -1018,6 +1184,7 @@ internal class NoteFieldController(private val initialText: String) {
     private var editable = false
     private var pendingFocus: Pair<Int, Boolean>? = null
     private var pendingText: Pair<String, Int>? = null
+    private var imeHeightPx = 0
 
     private val watcher = object : TextWatcher {
         override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
@@ -1081,6 +1248,8 @@ internal class NoteFieldController(private val initialText: String) {
         field.filters = arrayOf(limitFilter)
         field.applyMode(editable)
 
+        field.setImeHeight(imeHeightPx)
+
         pendingText?.let { (text, caret) ->
             pendingText = null
             applyText(text, caret)
@@ -1102,6 +1271,12 @@ internal class NoteFieldController(private val initialText: String) {
 
     fun setBottomFade(visible: Boolean) {
         view?.setBottomFade(visible)
+    }
+
+    /** Высота клавиатуры: по ней считается воздух под последней строкой. */
+    fun setImeHeight(px: Int) {
+        imeHeightPx = px
+        view?.setImeHeight(px)
     }
 
     /** Поставить текст извне (отмена, возврат) — без записи в историю и без потолка. */
@@ -1213,6 +1388,7 @@ internal fun NoteField(
     controller: NoteFieldController,
     editing: Boolean,
     bottomFade: Boolean,
+    imeHeightPx: Int,
     textColor: ComposeColor,
     cursorColor: ComposeColor,
     fontSize: TextUnit,
@@ -1232,12 +1408,14 @@ internal fun NoteField(
                 controller.applyStyle(text, cursor, textSizePx, lineHeightPx)
                 controller.setEditing(editing)
                 controller.setBottomFade(bottomFade)
+                controller.setImeHeight(imeHeightPx)
             }
         },
         update = { field ->
             controller.applyStyle(text, cursor, textSizePx, lineHeightPx)
             controller.setEditing(editing)
             controller.setBottomFade(bottomFade)
+            controller.setImeHeight(imeHeightPx)
         },
         modifier = modifier.fillMaxSize(),
     )

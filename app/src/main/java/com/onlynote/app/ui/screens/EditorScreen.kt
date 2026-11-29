@@ -1,6 +1,13 @@
 package com.onlynote.app.ui.screens
 
+import android.provider.Settings
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Box
@@ -45,6 +52,7 @@ import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextRange
@@ -91,11 +99,23 @@ fun EditorScreen(
     onSave: (body: String) -> Unit,
     onColorChange: (NoteColor) -> Unit,
     onDiscardBlank: () -> Unit,
+    onBlankChange: (Boolean) -> Unit = {},
     modifier: Modifier = Modifier,
 ) {
     val density = LocalDensity.current
     val focusManager = LocalFocusManager.current
     val limitText = stringResource(R.string.limit_reached)
+
+    // Ход строки поиска — 220 мс на экране, как у перехода между экранами.
+    // Compose делит длительность на системный масштаб анимаций (на телефоне
+    // он 0,5×), поэтому делим на него же: иначе выезд съедался бы вдвое.
+    val context = LocalContext.current
+    val animatorScale = remember(context) {
+        Settings.Global
+            .getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f)
+            .coerceIn(0.05f, 10f)
+    }
+    val revealMs = (SEARCH_REVEAL_MS / animatorScale).toInt()
 
     // 3.8 в редакторе не показывала один завершающий перевод строки: иначе внизу
     // появлялась пустая строка — чёрная полоса над клавиатурой. Держим так же:
@@ -184,11 +204,13 @@ fun EditorScreen(
     }
 
     // Колбэки поля переназначаются на каждой пересборке: они читают свежие состояния.
+    val currentBlankChange by rememberUpdatedState(onBlankChange)
     field.onTextChanged = { previous, next ->
         docText.value = next
         history.onChanged(previous, next)
         val line = next.noteHeading()
         if (heading.value != line) heading.value = line
+        currentBlankChange(next.isBlank())
     }
     field.onTap = { offset -> beginEditing(offset) }
     field.onLimitReached = { field.showNotice(limitText) }
@@ -196,6 +218,11 @@ fun EditorScreen(
     field.onRedoKey = { redo() }
 
     val currentSave by rememberUpdatedState(onSave)
+
+    // Пустоту заметки сообщаем наверх и сразу: пока новая заметка пустая,
+    // её строки в списке нет — иначе на выходе она мелькала на главном экране.
+    LaunchedEffect(note.id) { currentBlankChange(displayBody.isBlank()) }
+
 
     // Автосохранение: пауза в наборе 400 мс. Чтение текста — потоком,
     // а не в композиции: иначе каждая буква пересобирала бы весь экран.
@@ -221,9 +248,15 @@ fun EditorScreen(
     // чтение в композиции пересобирало бы экран на каждый кадр её анимации.
     val imeInsets = WindowInsets.ime
     var imeVisible by remember { mutableStateOf(false) }
+    // Высота клавиатуры идёт в поле: по ней там считается воздух под последней
+    // строкой. Читаем её вместе с видимостью — тем же потоком.
+    var imeHeightPx by remember { mutableIntStateOf(0) }
     var imeWasVisible by remember { mutableStateOf(false) }
     LaunchedEffect(density, imeInsets) {
-        snapshotFlow { imeInsets.getBottom(density) > 0 }.collect { imeVisible = it }
+        snapshotFlow { imeInsets.getBottom(density) }.collect {
+            imeHeightPx = it
+            imeVisible = it > 0
+        }
     }
     LaunchedEffect(imeVisible, editing) {
         if (!editing) {
@@ -340,38 +373,58 @@ fun EditorScreen(
             )
 
             // Разделитель цвета самой заметки между шапкой и текстом.
+            // Линия чёткая от края до края: это граница шапки, а не содержимое,
+            // которому нужно растворение.
             HorizontalDivider(color = skin.accent, thickness = 1.dp)
 
-            // Строка поиска живёт в постоянном слоте: если вставить её в Column
-            // условно, поле заметки ниже меняет позицию и Compose пересоздаёт
-            // AndroidView — вместе с текстом и прокруткой. Слот держит соседей на месте.
-            Box(modifier = Modifier.fillMaxWidth()) {
-                if (searching) {
-                    SearchBar(
-                        query = query,
-                        onQueryChange = {
-                            query = it
-                            matchIndex = 0
-                        },
-                        total = matchTotal,
-                        current = matchIndex,
-                        onPrev = {
-                            if (matchTotal > 0) matchIndex = (matchIndex - 1 + matchTotal) % matchTotal
-                        },
-                        onNext = {
-                            if (matchTotal > 0) matchIndex = (matchIndex + 1) % matchTotal
-                        },
-                        focusRequester = searchFocus,
-                        accent = skin.accent,
-                        textColor = skin.onEditor,
-                    )
-                }
+            // Строка поиска выезжает из-под цветного разделителя: слот растёт
+            // сверху вниз, а сама строка едет вниз из-под него — как ящик
+            // из-под полки. Выезд идёт в постоянном слоте, поэтому поле заметки
+            // ниже не пересобирается, а только опускается.
+            AnimatedVisibility(
+                visible = searching,
+                enter = expandVertically(
+                    animationSpec = tween(revealMs),
+                    expandFrom = Alignment.Top,
+                ) + slideInVertically(
+                    animationSpec = tween(revealMs),
+                    initialOffsetY = { -it },
+                ),
+                exit = shrinkVertically(
+                    animationSpec = tween(revealMs),
+                    shrinkTowards = Alignment.Top,
+                ) + slideOutVertically(
+                    animationSpec = tween(revealMs),
+                    targetOffsetY = { -it },
+                ),
+            ) {
+                SearchBar(
+                    query = query,
+                    onQueryChange = {
+                        query = it
+                        matchIndex = 0
+                    },
+                    total = matchTotal,
+                    current = matchIndex,
+                    onPrev = {
+                        if (matchTotal > 0) matchIndex = (matchIndex - 1 + matchTotal) % matchTotal
+                    },
+                    onNext = {
+                        if (matchTotal > 0) matchIndex = (matchIndex + 1) % matchTotal
+                    },
+                    focusRequester = searchFocus,
+                    accent = skin.accent,
+                    textColor = skin.onEditor,
+                )
             }
 
             NoteField(
                 controller = field,
                 editing = editing,
-                bottomFade = editing || searching,
+                imeHeightPx = imeHeightPx,
+                // Фейд внизу — всегда: текст растворяется у нижнего края
+                // и в просмотре, как он растворяется под шапкой.
+                bottomFade = true,
                 textColor = skin.onEditor,
                 cursorColor = skin.cursor,
                 fontSize = NOTE_FONT_SIZE.sp,
@@ -588,4 +641,12 @@ private const val NOTE_FONT_SIZE = 16
  * в шапке уже после того, как клавиатура уехала.
  */
 private const val IME_HIDE_GRACE = 80L
+
+/**
+ * Сколько строка поиска выезжает из-под цветного разделителя.
+ *
+ * 220 мс — тот же ход, что у перехода между экранами: одно движение на всё
+ * приложение, чтобы экраны не жили каждый в своём ритме.
+ */
+private const val SEARCH_REVEAL_MS = 220f
 

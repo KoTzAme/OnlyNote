@@ -2,6 +2,8 @@
 
 package com.onlynote.app.ui.screens
 
+import androidx.compose.animation.core.VisibilityThreshold
+import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -40,6 +42,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalConfiguration
@@ -68,12 +71,16 @@ private val STEP = 7.5.dp
 /**
  * Вертикальный воздух строки.
  *
- * Расстояние между полосками — это высота строки минус сама полоска, и высоту
+ * Расстояние между полосками — высота строки минус сама полоска, и высоту
  * задаёт кегль, а не отступ: при шаге в 7,5 dp зазор выходил 2,9 dp. Владелец
  * попросил вдвое больше, а потом на четверть меньше — отсюда 8,3 dp на сторону
  * и зазор около 4,8 dp на экране.
+ *
+ * 1.3: полоска выросла до 42 dp, и строка вырастает за ней. Воздух поднят до
+ * 11,8 dp, чтобы зазор между полосками остался прежним (2 dp): иначе полоски
+ * соседних заметок смыкаются в одну линию и перестают читаться по одной.
  */
-private val ROW_GAP = 8.3.dp
+private val ROW_GAP = 11.8.dp
 
 /**
  * Отступ от бокового края.
@@ -84,7 +91,15 @@ private val ROW_GAP = 8.3.dp
 private val SIDE = 5.dp
 
 private val STRIP_WIDTH = 3.75.dp
-private val STRIP_HEIGHT = 35.dp
+
+/**
+ * Длина полоски цвета.
+ *
+ * 1.3: было 35 dp, владелец попросил на 20 % длиннее — 42 dp (на экране
+ * с масштабом главного экрана это 50,4 dp). Строка растёт за полоской:
+ * высоту строки задаёт именно она.
+ */
+private val STRIP_HEIGHT = 42.dp
 
 /**
  * Ширина зоны, по которой ловится долгое нажатие полоски.
@@ -93,6 +108,23 @@ private val STRIP_HEIGHT = 35.dp
  * зона нажатия шире неё в четырнадцать раз.
  */
 private val STRIP_TOUCH_ZONE = 52.dp
+
+/**
+ * Уход строки при удалении: в 1,33 раза дольше стандартного.
+ *
+ * Стандарт Compose — пружина жёсткости 400. Сначала уход сделали вдвое
+ * дольше (жёсткость 100), потом владелец попросил ускорить в 1,5 раза:
+ * 100 × 1,5² = 225. Время хода пружины обратно пропорционально корню из
+ * жёсткости, поэтому 400 → 225 — это ровно 1,33 × времени стандарта при том
+ * же критическом демпфировании и той же форме движения. Той же пружиной
+ * едут вверх строки под удалённой — это одна анимация.
+ */
+private val ROW_REMOVAL = spring<Float>(dampingRatio = 1f, stiffness = 225f)
+private val ROW_PLACEMENT = spring<IntOffset>(
+    dampingRatio = 1f,
+    stiffness = 225f,
+    visibilityThreshold = IntOffset.VisibilityThreshold,
+)
 
 /**
  * Кегль названия. 1.1: было 21,25 SemiBold — на экране оно сравнялось
@@ -150,6 +182,10 @@ fun HomeScreen(
     archiveListState: LazyListState,
     pagerState: PagerState,
     snapshot: AppSnapshot,
+    // Заметка, которую сейчас пишут в редакторе и которая ещё пуста: её строка
+    // в списке не показывается. Иначе при выходе из пустой заметки она успевала
+    // мелькнуть на главном экране до того, как её удалит автоудаление.
+    hiddenNoteId: Long? = null,
     onOpenNote: (Note) -> Unit,
     onDeleteNote: (Note) -> Unit,
     onMoveNote: (Note) -> Unit,
@@ -193,7 +229,7 @@ fun HomeScreen(
                 ) { page ->
                     val archived = page == 1
                     NotesPage(
-                        notes = snapshot.notes(archived),
+                        notes = snapshot.notes(archived).filter { it.id != hiddenNoteId },
                         listState = if (archived) archiveListState else workListState,
                         emptyHint = newNoteHint,
                         onOpenNote = onOpenNote,
@@ -324,7 +360,10 @@ private fun NotesPage(
                     onClick = { onOpenNote(note) },
                     onLongClick = { onDeleteNote(note) },
                     onStripLongClick = { onMoveNote(note) },
-                    modifier = Modifier.animateItem(),
+                    modifier = Modifier.animateItem(
+                        placementSpec = ROW_PLACEMENT,
+                        fadeOutSpec = ROW_REMOVAL,
+                    ),
                 )
             }
             // Хвостовая пустота нужна только длинному списку: короткий и так
@@ -379,7 +418,9 @@ private fun NoteRow(
             .padding(horizontal = SIDE),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        // Цвет — маркер и единственная категория заметки.
+        // Цвет — маркер и единственная категория заметки. Края у полоски
+        // чёткие: за её концом ничего нет, и размывать там нечего. Фейды
+        // в приложении стоят только у текста, который правда уходит за край.
         Box(
             modifier = Modifier
                 .width(STRIP_WIDTH)

@@ -5,6 +5,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -167,7 +168,13 @@ private fun BackupAction(
 ) {
     Row(
         modifier = modifier
-            .clickable(onClick = onClick)
+            // Как и везде в приложении — без отклика нажатия: строка не
+            // подсвечивается. Ответ на нажатие даёт галочка, а не волна.
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick,
+            )
             .padding(vertical = ROW_PADDING),
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -202,7 +209,12 @@ private fun BackupEntryRow(entry: BackupEntry, onClick: () -> Unit) {
         overflow = TextOverflow.Ellipsis,
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            // Тот же отклик, что у пунктов главного шага: подсветки нет.
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null,
+                onClick = onClick,
+            )
             .padding(vertical = ROW_PADDING),
     )
 }
